@@ -182,8 +182,8 @@ func knockoutSearch(ctx context.Context, lines []string, sc scanner.Scanner, tem
 		}
 	}
 
-	// Only do line-by-line if we have a reasonable number of candidates
-	if len(neededIndices) > 0 && len(neededIndices) <= 50 {
+	// Line-by-line elimination on remaining candidates
+	if len(neededIndices) > 0 {
 		for _, idx := range neededIndices {
 			// Try blanking just this one line
 			content := buildKnockoutContentSingle(lines, needed, idx)
@@ -304,6 +304,17 @@ func FormatResult(r *Result) string {
 	sb.WriteString(fmt.Sprintf("  Status: DETECTED (%s)\n", r.ThreatName))
 	sb.WriteString(fmt.Sprintf("  Flagged regions: %d\n", len(r.Matches)))
 	sb.WriteString(fmt.Sprintf("  Total scans: %d\n\n", r.ScanCount))
+
+	// Check if this is a broad signature (>80% of lines flagged)
+	totalFlagged := 0
+	for _, m := range r.Matches {
+		totalFlagged += m.EndLine - m.StartLine + 1
+	}
+	if r.TotalLines > 0 && totalFlagged*100/r.TotalLines > 80 {
+		sb.WriteString("  [BROAD SIGNATURE] Detection depends on the entire file structure.\n")
+		sb.WriteString("  Patching individual lines will not evade this signature.\n")
+		sb.WriteString("  Consider: full rewrite, heavy obfuscation, or tool replacement.\n\n")
+	}
 
 	for i, m := range r.Matches {
 		if m.StartLine == m.EndLine {
