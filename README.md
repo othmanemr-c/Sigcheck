@@ -32,6 +32,7 @@ DefenderCheck is written in C# (.NET), which means it gets scanned by AMSI and f
 | **.NET Analysis** | `dotnet` | Parse .NET assemblies — IL metadata, #US heap strings, P/Invoke, suspicious APIs |
 | **EDR Detection** | `edr` | Detect 35+ EDR/AV products, check ntdll userland hooks |
 | **Defender Audit** | `info` | Read Defender configuration (exclusions, ASR rules, tamper protection) |
+| **Script Scanner** | `script` | Line-level script scanning — isolate exactly which lines trigger Defender |
 | **Format Detection** | `detect` | Auto-detect payload format (PE, shellcode, PS1, VBA, HTA, JScript) |
 
 ### What makes SigCheck different
@@ -42,6 +43,7 @@ DefenderCheck is written in C# (.NET), which means it gets scanned by AMSI and f
 - **MDE behavioral engine** — 100+ behavioral indicators mapped to MITRE ATT&CK across 10 analysis categories
 - **VDM database integration** — Cross-reference against 17,000+ extracted Defender signature rules
 - **OPSEC-aware** — VirusTotal links are opt-in (`--vt`) to avoid exposing IOCs
+- **Script line-level scanning** — Knockout-based approach isolates exactly which lines in .ps1/.vbs/.bat/.hta scripts trigger detection, with broad signature detection
 - **Multi-format support** — Auto-wraps non-PE payloads (shellcode, PS1, VBA, HTA, JScript) for scanning
 
 ## Installation
@@ -49,7 +51,7 @@ DefenderCheck is written in C# (.NET), which means it gets scanned by AMSI and f
 ### From source
 
 ```bash
-git clone https://github.com/yourusername/sigcheck.git
+git clone https://github.com/othmanemr-c/Sigcheck.git
 cd sigcheck
 go build -o sigcheck.exe .
 ```
@@ -169,6 +171,16 @@ sigcheck.exe edr
 sigcheck.exe info
 ```
 
+### Script line-level scan
+
+```
+sigcheck.exe script malicious.ps1
+```
+
+Supports: `.ps1`, `.psm1`, `.psd1`, `.vbs`, `.vba`, `.bat`, `.cmd`, `.hta`, `.js`, `.jse`
+
+Uses a knockout approach — blanks out sections while keeping the file intact, then narrows down to the exact lines that trigger detection. When the entire file is part of the signature (common with well-known tools), it flags a **broad signature** and recommends a full rewrite.
+
 ### Format detection
 
 ```
@@ -195,6 +207,7 @@ sigcheck/
 │   ├── defender/                  # Defender config reader
 │   ├── dotnet/                    # .NET assembly parser
 │   ├── etw/                       # ETW event capture
+│   ├── scriptscan/                # Script line-level scanner (knockout approach)
 │   ├── multiformat/               # Multi-format payload detection
 │   ├── yaragen/                   # YARA rule generator
 │   ├── reporter/                  # Output formatting (console, JSON)
@@ -250,6 +263,31 @@ sigcheck/
   [1] Behavior:Win32/DllInject.SB          1 match   90%
   [2] Behavior:Win32/ActiveConnToAttackerServer.I   1 match   90%
   [3] Behavior:Win32/MpTamperEx.B         24 matches  70%
+```
+
+### Script scan (Nishang Find-WMILocalAdminAccess.ps1)
+
+```
+  Lines:               92
+  Scans performed:     265
+
+  [!] DETECTED: Unknown
+
+  Status: DETECTED (Unknown)
+  Flagged regions: 1
+  Total scans: 265
+
+  [BROAD SIGNATURE] Detection depends on the entire file structure.
+  Patching individual lines will not evade this signature.
+  Consider: full rewrite, heavy obfuscation, or tool replacement.
+
+  [SIG 1] Lines 1-92 flagged
+
+  >  1 | function Find-WMILocalAdminAccess
+  >  2 | {
+  >  3 | <#
+  >  4 | .SYNOPSIS
+     ...
 ```
 
 ## Disclaimer
