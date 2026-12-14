@@ -1,0 +1,34 @@
+# Built binary
+sigcheck.exe
+sigcheck
+
+# Test samples (never push malware samples)
+*.exe.patched
+mimikatz*
+SharpHound*
+Rubeus*
+Seatbelt*
+Certify*
+SafetyKatz*
+
+# YARA output
+*.yar
+*.yara
+
+# ExtractedDefender local clone
+ExtractedDefender/
+
+# IDE / editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+Thumbs.db
+.DS_Store
+desktop.ini
+
+# Go build cache
+vendor/
