@@ -17,6 +17,7 @@ import (
 	"github.com/othmane/sigcheck/pkg/edr"
 	"github.com/othmane/sigcheck/pkg/etw"
 	"github.com/othmane/sigcheck/pkg/mde"
+	"github.com/othmane/sigcheck/pkg/scriptscan"
 	"github.com/othmane/sigcheck/pkg/multiformat"
 	"github.com/othmane/sigcheck/pkg/patcher"
 	"github.com/othmane/sigcheck/pkg/reporter"
@@ -62,7 +63,8 @@ Features:
   edr       Audit endpoint security (EDR, MDE, hooks, ASR, AMSI)
   etw       Capture Defender ETW events during scan
   dotnet    Analyze .NET assembly for suspicious patterns
-  detect    Identify payload format (PE, shellcode, PS1, VBA, HTA)`,
+  detect    Identify payload format (PE, shellcode, PS1, VBA, HTA)
+  script    Scan scripts (.ps1, .vbs, .hta, .bat) and show flagged lines`,
 }
 
 // ─── scan ────────────────────────────────────────────────────────────────────
@@ -633,6 +635,79 @@ Maps findings to MITRE ATT&CK techniques and assigns a risk score.`,
 	},
 }
 
+// ─── script ─────────────────────────────────────────────────────────────────
+
+var scriptCmd = &cobra.Command{
+	Use:   "script [file]",
+	Short: "Scan a script file and show which lines are flagged by Defender",
+	Long: `Performs line-level binary search on script files (.ps1, .psm1, .psd1,
+.vbs, .vba, .bat, .cmd, .js, .hta) to identify exactly which lines
+trigger Microsoft Defender detection. Shows flagged lines with surrounding
+context for quick identification and remediation.`,
+	Args: cobra.ExactArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		filePath := args[0]
+
+		fmt.Print(ui.Banner())
+
+		// Validate file exists
+		info, err := os.Stat(filePath)
+		if os.IsNotExist(err) {
+			return fmt.Errorf("file not found: %s", filePath)
+		}
+
+		// Check if it's a supported script type
+		scriptType, supported := scriptscan.IsSupported(filePath)
+		if !supported {
+			return fmt.Errorf("unsupported script type: %s\nSupported: .ps1, .psm1, .psd1, .vbs, .vba, .bat, .cmd, .js, .hta", filePath)
+		}
+
+		fmt.Println(ui.SectionHeader("SCRIPT SCAN"))
+		fmt.Println(ui.StatusLine("File", filePath))
+		fmt.Println(ui.StatusLine("Size", fmt.Sprintf("%d bytes", info.Size())))
+		fmt.Println(ui.StatusLine("Type", scriptType))
+
+		// Setup temp dir
+		tempDir, cleanup, err := splitter.SetupTempDir()
+		if err != nil {
+			return fmt.Errorf("failed to setup temp dir: %w", err)
+		}
+		defer cleanup()
+
+		// Use Defender static scanner
+		sc := scanner.NewDefenderScanner()
+		if !sc.IsAvailable() {
+			return fmt.Errorf("Defender scanner not available")
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+		defer cancel()
+
+		fmt.Println(ui.Info("Scanning script line-by-line..."))
+		fmt.Println()
+
+		result, err := scriptscan.Scan(ctx, filePath, sc, tempDir)
+		if err != nil {
+			return fmt.Errorf("script scan failed: %w", err)
+		}
+
+		fmt.Println(ui.StatusLine("Lines", fmt.Sprintf("%d", result.TotalLines)))
+		fmt.Println(ui.StatusLine("Scans performed", fmt.Sprintf("%d", result.ScanCount)))
+		fmt.Println()
+
+		if !result.Detected {
+			fmt.Println(ui.Clean("No signatures detected"))
+		} else {
+			fmt.Println(ui.Detected(result.ThreatName))
+			fmt.Println()
+			fmt.Println(ui.SectionHeader("FLAGGED LINES"))
+			fmt.Print(scriptscan.FormatResult(result))
+		}
+
+		return nil
+	},
+}
+
 // ─── detect ─────────────────────────────────────────────────────────────────
 
 var detectCmd = &cobra.Command{
@@ -700,6 +775,7 @@ func init() {
 	rootCmd.AddCommand(dotnetCmd)
 	rootCmd.AddCommand(etwCmd)
 	rootCmd.AddCommand(detectCmd)
+	rootCmd.AddCommand(scriptCmd)
 	rootCmd.AddCommand(edrCmd)
 	rootCmd.AddCommand(vdmCmd)
 	rootCmd.AddCommand(mdeCmd)
