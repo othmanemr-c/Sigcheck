@@ -89,8 +89,14 @@ func Scan(ctx context.Context, filePath string, sc scanner.Scanner, tempDir stri
 	result.ThreatName = verdict.ThreatName
 
 	// Step 2: Knockout-based search to isolate flagged lines
-	flagged, scans := knockoutSearch(ctx, lines, sc, tempDir)
+	flagged, scans, resolvedThreat := knockoutSearch(ctx, lines, sc, tempDir)
 	result.ScanCount += scans
+
+	// If initial scan couldn't get the threat name (e.g. MpCmdRun error 0x80508023
+	// when Defender has a real-time lock), use the name from knockout scans
+	if result.ThreatName == "Unknown" && resolvedThreat != "" {
+		result.ThreatName = resolvedThreat
+	}
 
 	// Step 3: Convert flagged line indices to ScriptMatch entries
 	result.Matches = buildMatches(flagged, lines, result.ThreatName)
@@ -102,10 +108,10 @@ func Scan(ctx context.Context, filePath string, sc scanner.Scanner, tempDir stri
 // out sections of the file. If blanking a section still triggers detection,
 // those lines are NOT part of the signature. If blanking removes the detection,
 // those lines ARE needed.
-func knockoutSearch(ctx context.Context, lines []string, sc scanner.Scanner, tempDir string) ([]int, int) {
+func knockoutSearch(ctx context.Context, lines []string, sc scanner.Scanner, tempDir string) ([]int, int, string) {
 	n := len(lines)
 	if n == 0 {
-		return nil, 0
+		return nil, 0, ""
 	}
 
 	// Track which lines are "needed" for detection
@@ -115,6 +121,7 @@ func knockoutSearch(ctx context.Context, lines []string, sc scanner.Scanner, tem
 	}
 
 	scans := 0
+	threatName := "" // Capture threat name from knockout scans
 
 	// Phase 1: Progressive halving — knock out large blocks to find which
 	// halves of the file contain signature-relevant lines
@@ -164,6 +171,10 @@ func knockoutSearch(ctx context.Context, lines []string, sc scanner.Scanner, tem
 				for i := start; i < end; i++ {
 					needed[i] = false
 				}
+				// Capture threat name from knockout scan if we don't have one yet
+				if threatName == "" && verdict.ThreatName != "" && verdict.ThreatName != "Unknown" {
+					threatName = verdict.ThreatName
+				}
 			}
 			// If NOT detected, these lines ARE needed — keep them marked
 		}
@@ -187,7 +198,7 @@ func knockoutSearch(ctx context.Context, lines []string, sc scanner.Scanner, tem
 						flagged = append(flagged, i)
 					}
 				}
-				return flagged, scans
+				return flagged, scans, threatName
 			}
 		}
 
@@ -228,6 +239,9 @@ func knockoutSearch(ctx context.Context, lines []string, sc scanner.Scanner, tem
 			if verdict.Detected {
 				// Still detected without this line — not needed
 				needed[idx] = false
+				if threatName == "" && verdict.ThreatName != "" && verdict.ThreatName != "Unknown" {
+					threatName = verdict.ThreatName
+				}
 			}
 		}
 	}
@@ -240,7 +254,7 @@ func knockoutSearch(ctx context.Context, lines []string, sc scanner.Scanner, tem
 		}
 	}
 
-	return flagged, scans
+	return flagged, scans, threatName
 }
 
 // buildKnockoutContent creates the file content with lines[start:end] blanked

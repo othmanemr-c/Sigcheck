@@ -170,42 +170,55 @@ func (a *AMSIScanner) Scan(ctx context.Context, filePath string) (*Verdict, erro
 // =============================================================================
 
 func extractThreatName(output string) string {
-	// Parse MpCmdRun output for threat name
-	// MpCmdRun formats vary by locale and version:
-	//   "Threat                  : HackTool:Win32/Mimikatz"
-	//   "Threat: Trojan:Win32/Meterpreter"
-	//   "found HackTool:PowerShell/Mimikatz!MSR"
-	//   "FOUND        HackTool:PowerShell/Nishang"
-	for _, line := range strings.Split(output, "\n") {
-		line = strings.TrimSpace(line)
+	// Parse MpCmdRun output for threat name.
+	// Real MpCmdRun output example:
+	//   Scan starting...
+	//   Scan finished.
+	//   Scanning C:\path\file.ps1 found 1 threats.
+	//   <===========================LIST OF DETECTED THREATS==========================>
+	//   ----------------------------- Threat information ------------------------------
+	//   Threat                  : Trojan:PowerShell/Boxter.HIA!MTB
+	//   Resources               : 1 total
+	//       file                : C:\path\file.ps1
 
-		// Pattern 1: "Threat" prefix with colon separator (most common)
-		if strings.HasPrefix(line, "Threat") && strings.Contains(line, ":") {
-			// Skip lines like "Threats found: 1" — we want the actual name
-			lower := strings.ToLower(line)
-			if strings.Contains(lower, "threats found") || strings.Contains(lower, "threat count") {
-				continue
-			}
-			// Split on first colon after "Threat"
-			idx := strings.Index(line, ":")
-			if idx >= 0 {
-				name := strings.TrimSpace(line[idx+1:])
-				// If the value contains another colon, it's a threat name like "HackTool:Win32/X"
-				// If not, it might be "Threat  : <name>" format
-				if name != "" && name != "0" {
-					return name
+	// Strategy: scan every word in the output for the universal threat name
+	// pattern "Category:Platform/Name" (e.g. "Trojan:PowerShell/Boxter.HIA!MTB").
+	// This works regardless of output format, locale, or spacing.
+	for _, word := range strings.Fields(output) {
+		word = strings.TrimRight(word, ".,;!)\r\n")
+		// Threat names always look like Category:Platform/Name
+		// e.g. HackTool:Win32/Mimikatz, Trojan:PowerShell/Boxter.HIA!MTB
+		// Exclude file paths (contain \ on Windows) and URLs (contain //)
+		if strings.Contains(word, "/") && strings.Contains(word, ":") &&
+			!strings.Contains(word, "\\") && !strings.Contains(word, "//") {
+			// Verify it looks like a threat: the part before : should be a category
+			parts := strings.SplitN(word, ":", 2)
+			if len(parts) == 2 && len(parts[0]) >= 3 && len(parts[1]) >= 3 {
+				// Known threat categories
+				cat := strings.ToLower(parts[0])
+				knownCats := []string{
+					"trojan", "hacktool", "virus", "worm", "backdoor",
+					"exploit", "ransom", "spyware", "adware", "pua",
+					"behavior", "virtool", "dos", "floodscan", "app",
+					"program", "tool", "constructor", "not-a-virus",
 				}
-			}
-		}
-
-		// Pattern 2: Line contains "found" followed by a threat identifier
-		// Matches "found HackTool:Win32/Mimikatz" or "FOUND Trojan:PowerShell/X"
-		lower := strings.ToLower(line)
-		if strings.Contains(lower, "found") {
-			// Look for threat pattern: Category:Platform/Name
-			for _, word := range strings.Fields(line) {
-				if strings.Contains(word, ":") && strings.Contains(word, "/") {
-					return strings.TrimRight(word, ".,;!)")
+				for _, k := range knownCats {
+					if strings.HasPrefix(cat, k) {
+						return word
+					}
+				}
+				// Even if category is unknown, if it has Category:Platform/Name shape
+				// and the Platform part contains a known OS, accept it
+				afterColon := parts[1]
+				if strings.Contains(afterColon, "/") {
+					platform := strings.SplitN(afterColon, "/", 2)[0]
+					plat := strings.ToLower(platform)
+					if plat == "win32" || plat == "win64" || plat == "powershell" ||
+						plat == "msil" || plat == "script" || plat == "linux" ||
+						plat == "macos" || plat == "js" || plat == "vbs" ||
+						plat == "html" || plat == "java" || plat == "php" {
+						return word
+					}
 				}
 			}
 		}
