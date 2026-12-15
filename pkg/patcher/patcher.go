@@ -13,12 +13,28 @@ import (
 	"github.com/othmane/sigcheck/pkg/splitter"
 )
 
+// PatchConfig controls auto-patching behavior
+type PatchConfig struct {
+	SafeMode bool // When true, refuse to modify CODE_PATTERN in .text — show advisory instead
+}
+
 // PatchResult holds the outcome of an auto-patch operation
 type PatchResult struct {
 	PatchedData   []byte
 	Patches       []Patch
+	Advisories    []Advisory // CODE_PATTERN regions skipped in safe mode
 	StillDetected bool
 	Iterations    int
+}
+
+// Advisory describes a flagged code region that was NOT patched (safe mode)
+type Advisory struct {
+	Offset      int64
+	Length      int64
+	HexDump     string   // Raw bytes as hex
+	Disassembly []string // Pseudo-disassembly of flagged bytes
+	Suggestions []string // What the operator could do manually
+	DangerBytes []string // Which critical bytes are in the flagged region
 }
 
 // Patch describes a single modification made to the binary
@@ -42,12 +58,14 @@ const (
 	StrategySectionRename
 	StrategyTimestampWipe
 	StrategyByteFlip
+	StrategyAdvisory // No modification — advisory only (safe mode)
 )
 
 func (s PatchStrategy) String() string {
 	names := []string{
 		"XOR_STRINGS", "NOP_SLED", "JUNK_INSERT", "IMPORT_SHUFFLE",
 		"STRING_ENCRYPT", "SECTION_RENAME", "TIMESTAMP_WIPE", "BYTE_FLIP",
+		"ADVISORY",
 	}
 	if int(s) < len(names) {
 		return names[s]
@@ -56,7 +74,12 @@ func (s PatchStrategy) String() string {
 }
 
 // AutoPatch attempts to automatically patch detected signatures and re-validate
-func AutoPatch(ctx context.Context, filePath string, result *splitter.Result, sc scanner.Scanner, cfg splitter.Config) (*PatchResult, error) {
+func AutoPatch(ctx context.Context, filePath string, result *splitter.Result, sc scanner.Scanner, cfg splitter.Config, patchCfg ...PatchConfig) (*PatchResult, error) {
+	var pcfg PatchConfig
+	if len(patchCfg) > 0 {
+		pcfg = patchCfg[0]
+	}
+
 	data, err := os.ReadFile(filePath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read file: %w", err)
@@ -70,10 +93,13 @@ func AutoPatch(ctx context.Context, filePath string, result *splitter.Result, sc
 
 	// Apply patches based on signature classification
 	for _, a := range analyses {
-		patches := selectPatches(a, patchResult.PatchedData, result.PEInfo)
+		patches, advisory := selectPatchesSafe(a, patchResult.PatchedData, result.PEInfo, pcfg.SafeMode)
 		for _, p := range patches {
 			applyPatch(patchResult.PatchedData, p)
 			patchResult.Patches = append(patchResult.Patches, p)
+		}
+		if advisory != nil {
+			patchResult.Advisories = append(patchResult.Advisories, *advisory)
 		}
 	}
 
@@ -114,10 +140,13 @@ func AutoPatch(ctx context.Context, filePath string, result *splitter.Result, sc
 		// Apply more patches to newly found signatures
 		newAnalyses := analyzer.Analyze(newResult)
 		for _, a := range newAnalyses {
-			patches := selectPatches(a, patchResult.PatchedData, result.PEInfo)
+			patches, advisory := selectPatchesSafe(a, patchResult.PatchedData, result.PEInfo, pcfg.SafeMode)
 			for _, p := range patches {
 				applyPatch(patchResult.PatchedData, p)
 				patchResult.Patches = append(patchResult.Patches, p)
+			}
+			if advisory != nil {
+				patchResult.Advisories = append(patchResult.Advisories, *advisory)
 			}
 		}
 	}
@@ -126,8 +155,15 @@ func AutoPatch(ctx context.Context, filePath string, result *splitter.Result, sc
 	return patchResult, nil
 }
 
-// selectPatches chooses the best patching strategy based on signature type
+// selectPatches chooses the best patching strategy based on signature type (legacy — no safe mode)
 func selectPatches(a analyzer.Analysis, data []byte, peInfo *pe.Info) []Patch {
+	patches, _ := selectPatchesSafe(a, data, peInfo, false)
+	return patches
+}
+
+// selectPatchesSafe chooses the best patching strategy, with safe mode support.
+// In safe mode, CODE_PATTERN signatures are NOT patched — an advisory is returned instead.
+func selectPatchesSafe(a analyzer.Analysis, data []byte, peInfo *pe.Info, safeMode bool) ([]Patch, *Advisory) {
 	var patches []Patch
 
 	switch a.SigType {
@@ -135,11 +171,14 @@ func selectPatches(a analyzer.Analysis, data []byte, peInfo *pe.Info) []Patch {
 		patches = append(patches, patchStrings(a, data)...)
 
 	case analyzer.SigImportTable:
-		// Can't safely rewrite imports automatically in a static patch,
-		// but we can shuffle IAT order and rename DLL references
 		patches = append(patches, patchImportHints(a, data, peInfo)...)
 
 	case analyzer.SigCodePattern:
+		if safeMode {
+			// Don't touch executable code — generate advisory instead
+			adv := buildCodeAdvisory(a, data, peInfo)
+			return nil, &adv
+		}
 		patches = append(patches, patchCodePattern(a, data)...)
 
 	case analyzer.SigResourceMatch:
@@ -149,11 +188,102 @@ func selectPatches(a analyzer.Analysis, data []byte, peInfo *pe.Info) []Patch {
 		// Already handled by patchHeaders
 
 	default:
-		// Fallback: XOR the flagged region with a random key
 		patches = append(patches, patchFallback(a, data)...)
 	}
 
-	return patches
+	return patches, nil
+}
+
+// buildCodeAdvisory creates an advisory for a CODE_PATTERN signature region
+// instead of patching it, showing the operator what bytes are there and
+// what they should do manually.
+func buildCodeAdvisory(a analyzer.Analysis, data []byte, peInfo *pe.Info) Advisory {
+	offset := a.Match.Offset
+	length := a.Match.Length
+	if length > int64(len(data))-offset {
+		length = int64(len(data)) - offset
+	}
+
+	// Build hex dump
+	region := data[offset : offset+length]
+	hexDump := fmt.Sprintf("%X", region)
+
+	// Identify dangerous bytes in the region
+	var dangerBytes []string
+	for i := int64(0); i < length; i++ {
+		b := data[offset+i]
+		switch {
+		case i+1 < length && b == 0x0F && data[offset+i+1] == 0x05:
+			dangerBytes = append(dangerBytes, fmt.Sprintf("0x%X: SYSCALL (0F 05)", offset+i))
+		case b == 0xE8:
+			dangerBytes = append(dangerBytes, fmt.Sprintf("0x%X: CALL rel32 (E8)", offset+i))
+		case b == 0xE9:
+			dangerBytes = append(dangerBytes, fmt.Sprintf("0x%X: JMP rel32 (E9)", offset+i))
+		case b == 0xFF:
+			dangerBytes = append(dangerBytes, fmt.Sprintf("0x%X: CALL/JMP indirect (FF)", offset+i))
+		case b == 0xC3:
+			dangerBytes = append(dangerBytes, fmt.Sprintf("0x%X: RET (C3)", offset+i))
+		case b == 0xC2:
+			dangerBytes = append(dangerBytes, fmt.Sprintf("0x%X: RET imm16 (C2)", offset+i))
+		case b == 0x55 && i+2 < length && data[offset+i+1] == 0x48 && data[offset+i+2] == 0x89:
+			dangerBytes = append(dangerBytes, fmt.Sprintf("0x%X: Function prologue (push rbp; mov ...)", offset+i))
+		case b == 0x48 && i+2 < length && data[offset+i+1] == 0x83 && data[offset+i+2] == 0xEC:
+			dangerBytes = append(dangerBytes, fmt.Sprintf("0x%X: Stack frame setup (sub rsp, imm8)", offset+i))
+		}
+	}
+
+	// Pseudo-disassembly: show instruction-like groups
+	var disasm []string
+	for i := int64(0); i < length && i < 64; i++ {
+		b := data[offset+i]
+		switch {
+		case b == 0x90:
+			disasm = append(disasm, fmt.Sprintf("  0x%X: NOP", offset+i))
+		case b == 0xCC:
+			disasm = append(disasm, fmt.Sprintf("  0x%X: INT3", offset+i))
+		case b == 0xC3:
+			disasm = append(disasm, fmt.Sprintf("  0x%X: RET", offset+i))
+		case i+1 < length && b == 0x0F && data[offset+i+1] == 0x05:
+			disasm = append(disasm, fmt.Sprintf("  0x%X: SYSCALL", offset+i))
+			i++ // skip 0x05
+		case b == 0xE8 && i+4 < length:
+			rel := int32(binary.LittleEndian.Uint32(data[offset+i+1 : offset+i+5]))
+			target := int64(offset+i+5) + int64(rel)
+			disasm = append(disasm, fmt.Sprintf("  0x%X: CALL 0x%X", offset+i, target))
+			i += 4
+		case b == 0xE9 && i+4 < length:
+			rel := int32(binary.LittleEndian.Uint32(data[offset+i+1 : offset+i+5]))
+			target := int64(offset+i+5) + int64(rel)
+			disasm = append(disasm, fmt.Sprintf("  0x%X: JMP 0x%X", offset+i, target))
+			i += 4
+		}
+	}
+	if length > 64 {
+		disasm = append(disasm, fmt.Sprintf("  ... (%d more bytes)", length-64))
+	}
+
+	// Build suggestions
+	suggestions := []string{
+		"Rewrite the flagged function with different instruction sequences (same logic, different encoding)",
+		"Insert junk instructions (e.g., xor eax,eax; nop) between flagged instructions to shift offsets",
+		"Use instruction substitution: mov rax,0 → xor rax,rax; push/pop → sub rsp,8; mov [rsp],reg",
+		"Reorder independent instructions and adjust relative offsets",
+		"If the signature spans a function boundary, split the function or inline it",
+	}
+	if len(dangerBytes) > 0 {
+		suggestions = append([]string{
+			fmt.Sprintf("WARNING: %d critical instruction(s) found — do NOT blindly patch these bytes", len(dangerBytes)),
+		}, suggestions...)
+	}
+
+	return Advisory{
+		Offset:      offset,
+		Length:      length,
+		HexDump:     hexDump,
+		Disassembly: disasm,
+		Suggestions: suggestions,
+		DangerBytes: dangerBytes,
+	}
 }
 
 // ─── Patch strategies ────────────────────────────────────────────────────────

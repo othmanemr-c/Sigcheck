@@ -171,12 +171,42 @@ func (a *AMSIScanner) Scan(ctx context.Context, filePath string) (*Verdict, erro
 
 func extractThreatName(output string) string {
 	// Parse MpCmdRun output for threat name
+	// MpCmdRun formats vary by locale and version:
+	//   "Threat                  : HackTool:Win32/Mimikatz"
+	//   "Threat: Trojan:Win32/Meterpreter"
+	//   "found HackTool:PowerShell/Mimikatz!MSR"
+	//   "FOUND        HackTool:PowerShell/Nishang"
 	for _, line := range strings.Split(output, "\n") {
 		line = strings.TrimSpace(line)
+
+		// Pattern 1: "Threat" prefix with colon separator (most common)
 		if strings.HasPrefix(line, "Threat") && strings.Contains(line, ":") {
-			parts := strings.SplitN(line, ":", 2)
-			if len(parts) == 2 {
-				return strings.TrimSpace(parts[1])
+			// Skip lines like "Threats found: 1" — we want the actual name
+			lower := strings.ToLower(line)
+			if strings.Contains(lower, "threats found") || strings.Contains(lower, "threat count") {
+				continue
+			}
+			// Split on first colon after "Threat"
+			idx := strings.Index(line, ":")
+			if idx >= 0 {
+				name := strings.TrimSpace(line[idx+1:])
+				// If the value contains another colon, it's a threat name like "HackTool:Win32/X"
+				// If not, it might be "Threat  : <name>" format
+				if name != "" && name != "0" {
+					return name
+				}
+			}
+		}
+
+		// Pattern 2: Line contains "found" followed by a threat identifier
+		// Matches "found HackTool:Win32/Mimikatz" or "FOUND Trojan:PowerShell/X"
+		lower := strings.ToLower(line)
+		if strings.Contains(lower, "found") {
+			// Look for threat pattern: Category:Platform/Name
+			for _, word := range strings.Fields(line) {
+				if strings.Contains(word, ":") && strings.Contains(word, "/") {
+					return strings.TrimRight(word, ".,;!)")
+				}
 			}
 		}
 	}

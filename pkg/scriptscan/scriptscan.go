@@ -123,6 +123,8 @@ func knockoutSearch(ctx context.Context, lines []string, sc scanner.Scanner, tem
 		chunkSize = 1
 	}
 
+	firstRound := true
+
 	for chunkSize >= 1 {
 		for start := 0; start < n; start += chunkSize {
 			end := start + chunkSize
@@ -164,6 +166,29 @@ func knockoutSearch(ctx context.Context, lines []string, sc scanner.Scanner, tem
 				}
 			}
 			// If NOT detected, these lines ARE needed — keep them marked
+		}
+
+		// Early exit: after first round (n/2 chunks), if both halves are still
+		// needed, it's a broad/fuzzy signature covering the whole file.
+		// No point running 600+ more scans that will all say "needed".
+		if firstRound {
+			firstRound = false
+			neededCount := 0
+			for _, v := range needed {
+				if v {
+					neededCount++
+				}
+			}
+			if neededCount*100/n > 80 {
+				// Broad signature — return all needed lines immediately
+				var flagged []int
+				for i, v := range needed {
+					if v {
+						flagged = append(flagged, i)
+					}
+				}
+				return flagged, scans
+			}
 		}
 
 		// Halve the chunk size

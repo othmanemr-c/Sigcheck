@@ -46,6 +46,7 @@ var (
 	vdmTop       int
 	vdmMinConf   float64
 	showVTLink   bool
+	safeMode     bool
 )
 
 var rootCmd = &cobra.Command{
@@ -224,21 +225,60 @@ func runScan(cmd *cobra.Command, args []string) error {
 		// Auto-patch if requested
 		if autoPatch && result.Detected {
 			fmt.Println(ui.SectionHeader("AUTO-PATCH"))
-			patchResult, err := patcher.AutoPatch(ctx, filePath, result, sc, cfg)
+			if safeMode {
+				fmt.Println(ui.Info("Safe mode enabled — CODE_PATTERN signatures will NOT be auto-patched"))
+			}
+			pcfg := patcher.PatchConfig{SafeMode: safeMode}
+			patchResult, err := patcher.AutoPatch(ctx, filePath, result, sc, cfg, pcfg)
 			if err != nil {
 				fmt.Fprintln(os.Stderr, ui.Error(fmt.Sprintf("Auto-patch failed: %v", err)))
 			} else {
+				// Display advisories first (safe mode skipped regions)
+				if len(patchResult.Advisories) > 0 {
+					fmt.Println()
+					fmt.Println(ui.SectionHeader("CODE ADVISORIES (not patched)"))
+					for i, adv := range patchResult.Advisories {
+						fmt.Printf("  [ADVISORY %d] Code region at 0x%X (%d bytes)\n", i+1, adv.Offset, adv.Length)
+						if len(adv.DangerBytes) > 0 {
+							fmt.Println("  Critical instructions found (DO NOT blindly modify):")
+							for _, d := range adv.DangerBytes {
+								fmt.Printf("    ⚠ %s\n", d)
+							}
+						}
+						if len(adv.Disassembly) > 0 {
+							fmt.Println("  Disassembly:")
+							for _, d := range adv.Disassembly {
+								fmt.Println(d)
+							}
+						}
+						fmt.Println("  Hex: " + adv.HexDump)
+						fmt.Println("  Suggestions:")
+						for _, s := range adv.Suggestions {
+							fmt.Printf("    → %s\n", s)
+						}
+						fmt.Println()
+					}
+				}
+
 				outPath := patchOutput
 				if outPath == "" {
 					outPath = filePath + ".patched"
 				}
-				if err := os.WriteFile(outPath, patchResult.PatchedData, 0755); err != nil {
-					return fmt.Errorf("failed to write patched file: %w", err)
+				if len(patchResult.Patches) > 0 {
+					if err := os.WriteFile(outPath, patchResult.PatchedData, 0755); err != nil {
+						return fmt.Errorf("failed to write patched file: %w", err)
+					}
+					fmt.Println(ui.Success(fmt.Sprintf("Patched file written to: %s", outPath)))
 				}
-				fmt.Println(ui.Success(fmt.Sprintf("Patched file written to: %s", outPath)))
 				fmt.Println(ui.StatusLine("Patches applied", fmt.Sprintf("%d", len(patchResult.Patches))))
+				if len(patchResult.Advisories) > 0 {
+					fmt.Println(ui.StatusLine("Code regions skipped (safe)", fmt.Sprintf("%d", len(patchResult.Advisories))))
+				}
 				if patchResult.StillDetected {
 					fmt.Println(ui.Detected("Post-patch: STILL DETECTED"))
+					if len(patchResult.Advisories) > 0 {
+						fmt.Println(ui.Info("Remaining detections may be from skipped CODE_PATTERN regions — review advisories above"))
+					}
 				} else {
 					fmt.Println(ui.Clean("Post-patch: CLEAN"))
 				}
@@ -753,6 +793,10 @@ func init() {
 	// Patch command flags
 	patchCmd.Flags().StringVar(&patchOutput, "out", "", "Output path for patched file")
 	patchCmd.Flags().StringVarP(&scanMode, "mode", "m", "static", "Scan mode: static, amsi, both")
+	patchCmd.Flags().BoolVar(&safeMode, "safe", false, "Safe mode: don't auto-patch CODE_PATTERN (show advisory instead)")
+
+	// Safe flag on scan --patch too
+	scanCmd.Flags().BoolVar(&safeMode, "safe", false, "Safe mode: don't auto-patch CODE_PATTERN (show advisory instead)")
 
 	// YARA command flags
 	yaraCmd.Flags().StringVar(&yaraOutput, "out", "", "Output path for YARA rule")
